@@ -47,6 +47,15 @@ function libraryRows(summary: ManagementSummary): LibraryRow[] {
   })
 }
 
+function filterRows(rows: LibraryRow[], category: LibraryFilter, query: string): LibraryRow[] {
+  const needle = query.trim().toLowerCase()
+  return rows.filter(row => {
+    if (category !== '全部' && row.category !== category) return false
+    return !needle || [row.category, row.text, 'environment' in row ? row.environment : '']
+      .some(text => text.toLowerCase().includes(needle))
+  })
+}
+
 class StaleMemoryError extends Error {}
 
 async function requestMemory(enabled?: boolean, signal?: AbortSignal): Promise<MemorySnapshot> {
@@ -171,8 +180,14 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState('')
       const [draftRevision, setDraftRevision] = React.useState(revision)
       const [error, setError] = React.useState<Error | null>(null)
-      const editButton = React.useRef<HTMLButtonElement>(null)
-      const forgetButton = React.useRef<HTMLButtonElement>(null)
+      const dialog = React.useRef<HTMLDialogElement>(null)
+
+      React.useEffect(() => {
+        const modal = dialog.current
+        if (!mode || !modal) return
+        modal.showModal()
+        return () => modal.close()
+      }, [mode])
 
       function open(next: typeof mode) {
         setError(null)
@@ -182,7 +197,10 @@ window.__ModuleLoader__.load({
       }
 
       function cancel() {
-        (mode === 'correct' ? editButton : forgetButton).current?.focus()
+        if (error instanceof StaleMemoryError) {
+          onReload()
+          return
+        }
         open(null)
       }
 
@@ -194,8 +212,8 @@ window.__ModuleLoader__.load({
           const updated = await requestManagementSummary(undefined, action === 'correct'
             ? { ...item, action, text: draft }
             : { ...item, action })
-          setMode(null)
           onSaved(updated, action)
+          setMode(null)
         } catch (failure) {
           setError(failure instanceof Error ? failure : new Error('保存失败，请重试。'))
         } finally {
@@ -212,14 +230,19 @@ window.__ModuleLoader__.load({
           h('h3', null, '来源'),
           entry.manual
             ? h('p', null, '这条内容来自你的手动更正。')
-            : h(SourceDetails, { entryKey: entry.key }),
+            : h(SourceDetails, { key: revision, entryKey: entry.key }),
         ),
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginBlock: '12px 8px' } },
-          h('button', { ref: editButton, type: 'button', style: actionStyle, disabled: saving || stale,
+          h('button', { type: 'button', style: actionStyle, disabled: saving,
             'aria-expanded': mode === 'correct', onClick: () => open('correct') }, '更正'),
-          h('button', { ref: forgetButton, type: 'button', style: actionStyle, disabled: saving || stale,
+          h('button', { type: 'button', style: actionStyle, disabled: saving,
             'aria-expanded': mode === 'forget', onClick: () => open('forget') }, '忘记此条'),
         ),
+        mode ? h('dialog', {
+          ref: dialog, className: 'memory-modal', 'aria-labelledby': 'mydsh-memory-modal-title',
+          onCancel: (event: React.SyntheticEvent) => { event.preventDefault(); if (!saving) cancel() },
+        },
+        h('h3', { id: 'mydsh-memory-modal-title' }, mode === 'correct' ? '更正记忆' : '忘记这条记忆？'),
         mode === 'correct' ? h('form', {
           style: { display: 'grid', gap: 8, marginTop: 8 },
           onSubmit: (event: React.FormEvent) => { event.preventDefault(); void save('correct') },
@@ -236,16 +259,17 @@ window.__ModuleLoader__.load({
             h('button', { type: 'submit', style: actionStyle, disabled: saving || stale || !draft.trim() || draft.trim() === entry.text }, '保存更正'),
             button('取消', cancel),
           ),
-        ) : null,
-        mode === 'forget' ? h('div', null,
+        ) : h('div', null,
+          h('p', { style: { marginBottom: 8 } }, entry.text),
           h('p', null, '忘记后，新的会话会停止使用这条记忆。原会话记录仍可查看。'),
           h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+            h('button', { type: 'button', style: actionStyle, disabled: saving, autoFocus: true, onClick: cancel }, '取消'),
             button('确认忘记', () => { void save('forget') }, saving || stale),
-            button('取消', cancel),
           ),
-        ) : null,
+        ),
         error ? h('p', { role: 'alert' }, error.message) : null,
         stale ? button('重新加载', onReload) : null,
+        ) : null,
       )
     }
 
@@ -283,25 +307,30 @@ window.__ModuleLoader__.load({
 
       function reload() {
         setError('')
+        setSummary(null)
         setAttempt(previous => previous + 1)
-        search.current?.focus()
+        window.requestAnimationFrame(() => search.current?.focus({ preventScroll: true }))
       }
 
       const rows = summary ? libraryRows(summary) : []
       const needle = query.trim().toLowerCase()
-      const matches = rows.filter(row => {
-        if (filter !== '全部' && row.category !== filter) return false
-        return !needle || [row.category, row.text, 'environment' in row ? row.environment : '']
-          .some(text => text.toLowerCase().includes(needle))
-      })
+      const matches = filterRows(rows, filter, needle)
       const selected = matches.find(row => row.id === selectedId) ?? matches[0]
+
+      function filterResults(category: LibraryFilter, text: string) {
+        const remaining = filterRows(rows, category, text)
+        setSelectedId((remaining.find(row => row.id === selected?.id) ?? remaining[0])?.id)
+        setFilter(category)
+        setQuery(text)
+      }
 
       function saved(updated: ManagementSummary, action: MemoryEdit['action']) {
         request.current?.abort()
         setSummary(updated)
+        setAttempt(previous => previous + 1)
         setError('')
         setNotice(action === 'correct' ? '已更正这条记忆。' : '已忘记这条记忆。')
-        search.current?.focus({ preventScroll: true })
+        window.requestAnimationFrame(() => search.current?.focus({ preventScroll: true }))
       }
 
       return h(React.Fragment, null,
@@ -314,13 +343,13 @@ window.__ModuleLoader__.load({
             libraryFilters.map(category => h('button', {
               key: category, type: 'button', 'aria-pressed': filter === category,
               disabled: saving,
-              onClick: () => { setFilter(category); setSelectedId(undefined) },
+              onClick: () => filterResults(category, query),
             }, category)),
           ),
           h('input', {
             ref: search, className: 'memory-search', type: 'search', 'aria-label': '搜索记忆',
             placeholder: '搜索记忆…', value: query, readOnly: saving,
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setQuery(event.currentTarget.value),
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => filterResults(filter, event.currentTarget.value),
           }),
         ),
         notice ? h('p', { role: 'status' }, notice) : null,

@@ -56,6 +56,11 @@ export const libraryStyle = `
 .mydsh-memory-library .memory-evidence {
   margin-top: 14px; border-top: 1px solid var(--memory-line); padding-top: 10px;
 }
+.mydsh-memory-library .memory-modal {
+  box-sizing: border-box; width: min(34em, calc(100% - 28px)); color: CanvasText; background: Canvas;
+  border: 1px solid var(--memory-line); border-radius: 8px; padding: 16px; overflow-wrap: anywhere;
+}
+.mydsh-memory-library .memory-modal::backdrop { background: rgb(0 0 0 / .55); }
 .mydsh-memory-library .memory-setting {
   padding: 12px 14px; border: 1px solid var(--memory-line); border-radius: 8px; display: grid; gap: 8px;
 }
