@@ -1,5 +1,6 @@
 import type * as React from 'react'
 import type { ClientContext } from './types'
+import { libraryStyle } from './library-style'
 
 interface MemorySnapshot {
   enabled: boolean
@@ -29,6 +30,24 @@ type MemoryEdit = { key: string; revision: string } & (
 )
 
 const summaryUnavailable = '暂时无法读取记忆摘要。'
+const libraryFilters = ['全部', '个人背景', '协作偏好', '本机环境'] as const
+type LibraryFilter = typeof libraryFilters[number]
+type LibraryRow =
+  | { id: string; category: string; text: string; entry: MemoryEntry }
+  | { id: 'environment'; category: '本机环境'; text: string; environment: string }
+
+function libraryRows(summary: ManagementSummary): LibraryRow[] {
+  return summary.sections.flatMap<LibraryRow>(section => {
+    if (section.title === '本机环境') {
+      return [{ id: 'environment', category: '本机环境', text: '本机开发工具', environment: section.text }]
+    }
+    return section.entries.map(entry => ({
+      id: 'memory:' + entry.key, category: section.title, text: entry.text, entry,
+    }))
+  })
+}
+
+class StaleMemoryError extends Error {}
 
 async function requestMemory(enabled?: boolean, signal?: AbortSignal): Promise<MemorySnapshot> {
   const response = await fetch(new URL('api/mydsh-memory/settings', document.baseURI), {
@@ -52,6 +71,9 @@ async function requestManagementSummary(signal?: AbortSignal, edit?: MemoryEdit)
   }).catch(() => { throw new Error(summaryUnavailable) })
   if (response.status === 404 && !edit) {
     throw new Error('当前 DSH 后台尚未加载记忆摘要功能。请从系统托盘退出 DSH，再重新打开。')
+  }
+  if (edit && (response.status === 409 || response.status === 404)) {
+    throw new StaleMemoryError('记忆已更新。请重新加载后核对这条记忆，再提交操作。')
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null)
@@ -137,52 +159,67 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function EntryManagement({ entry, revision, onSaved }: {
+    function EntryManagement({ entry, revision, saving, onSaved, onSaving, onReload }: {
       entry: MemoryEntry
       revision: string
-      onSaved: (summary: ManagementSummary, message: string) => void
+      saving: boolean
+      onSaved: (summary: ManagementSummary, action: MemoryEdit['action']) => void
+      onSaving: (saving: boolean) => void
+      onReload: () => void
     }): React.ReactElement {
-      const [mode, setMode] = React.useState<'source' | 'correct' | 'forget' | null>(null)
+      const [mode, setMode] = React.useState<'correct' | 'forget' | null>(null)
       const [draft, setDraft] = React.useState('')
-      const [saving, setSaving] = React.useState(false)
-      const [error, setError] = React.useState('')
+      const [draftRevision, setDraftRevision] = React.useState(revision)
+      const [error, setError] = React.useState<Error | null>(null)
+      const editButton = React.useRef<HTMLButtonElement>(null)
+      const forgetButton = React.useRef<HTMLButtonElement>(null)
 
       function open(next: typeof mode) {
-        setError('')
+        setError(null)
         setDraft(entry.text)
+        setDraftRevision(revision)
         setMode(next)
       }
 
+      function cancel() {
+        (mode === 'correct' ? editButton : forgetButton).current?.focus()
+        open(null)
+      }
+
       async function save(action: MemoryEdit['action']) {
-        setSaving(true)
-        setError('')
+        onSaving(true)
+        setError(null)
         try {
-          const item = { key: entry.key, revision }
+          const item = { key: entry.key, revision: draftRevision }
           const updated = await requestManagementSummary(undefined, action === 'correct'
             ? { ...item, action, text: draft }
             : { ...item, action })
           setMode(null)
-          onSaved(updated, action === 'correct' ? '已更正这条记忆。' : '已忘记这条记忆。')
+          onSaved(updated, action)
         } catch (failure) {
-          setError(failure instanceof Error ? failure.message : '保存失败，请重试。')
+          setError(failure instanceof Error ? failure : new Error('保存失败，请重试。'))
         } finally {
-          setSaving(false)
+          onSaving(false)
         }
       }
 
+      const stale = error instanceof StaleMemoryError
       const button = (label: string, onClick: () => void, disabled = saving) =>
         h('button', { type: 'button', style: actionStyle, disabled, onClick }, label)
-      return h('li', { style: { paddingBlock: 10, overflowWrap: 'anywhere' } },
-        h('p', { style: { margin: '0 0 8px' } }, entry.text, entry.manual ? h('small', { style: { opacity: 0.7 } }, ' · 手动更正') : null),
-        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
-          h('button', {
-            type: 'button', style: actionStyle, disabled: saving, 'aria-expanded': mode === 'source',
-            onClick: () => open(mode === 'source' ? null : 'source'),
-          }, mode === 'source' ? '收起来源' : '查看来源'),
-          button('更正', () => open('correct')),
-          button('忘记', () => open('forget')),
+      return h(React.Fragment, null,
+        h('p', null, entry.text, entry.manual ? h('small', { className: 'memory-secondary' }, ' · 手动更正') : null),
+        h('section', { className: 'memory-evidence', 'aria-label': '来源' },
+          h('h3', null, '来源'),
+          entry.manual
+            ? h('p', null, '这条内容来自你的手动更正。')
+            : h(SourceDetails, { entryKey: entry.key }),
         ),
-        mode === 'source' ? h(SourceDetails, { entryKey: entry.key }) : null,
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginBlock: '12px 8px' } },
+          h('button', { ref: editButton, type: 'button', style: actionStyle, disabled: saving || stale,
+            'aria-expanded': mode === 'correct', onClick: () => open('correct') }, '更正'),
+          h('button', { ref: forgetButton, type: 'button', style: actionStyle, disabled: saving || stale,
+            'aria-expanded': mode === 'forget', onClick: () => open('forget') }, '忘记此条'),
+        ),
         mode === 'correct' ? h('form', {
           style: { display: 'grid', gap: 8, marginTop: 8 },
           onSubmit: (event: React.FormEvent) => { event.preventDefault(); void save('correct') },
@@ -190,148 +227,203 @@ window.__ModuleLoader__.load({
           h('label', null, '更正后的内容',
             h('textarea', {
               value: draft, rows: 3, maxLength: 350, autoFocus: true, required: true, disabled: saving,
-              style: { display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 4, font: 'inherit', color: 'inherit', background: 'transparent' },
+              style: { display: 'block', width: '100%', boxSizing: 'border-box', marginTop: 4, padding: 6,
+                font: 'inherit', color: 'inherit', background: 'transparent', border: '1px solid var(--memory-line)', borderRadius: 6 },
               onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => setDraft(event.target.value),
             }),
           ),
           h('div', { style: { display: 'flex', gap: 8 } },
-            h('button', { type: 'submit', style: actionStyle, disabled: saving || !draft.trim() || draft.trim() === entry.text }, '保存更正'),
-            button('取消', () => open(null)),
+            h('button', { type: 'submit', style: actionStyle, disabled: saving || stale || !draft.trim() || draft.trim() === entry.text }, '保存更正'),
+            button('取消', cancel),
           ),
         ) : null,
         mode === 'forget' ? h('div', null,
           h('p', null, '忘记后，新的会话会停止使用这条记忆。原会话记录仍可查看。'),
-          h('div', { style: { display: 'flex', gap: 8 } },
-            button('确认忘记', () => { void save('forget') }),
-            button('取消', () => open(null)),
+          h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+            button('确认忘记', () => { void save('forget') }, saving || stale),
+            button('取消', cancel),
           ),
         ) : null,
-        error ? h('p', { role: 'alert' }, error) : null,
+        error ? h('p', { role: 'alert' }, error.message) : null,
+        stale ? button('重新加载', onReload) : null,
       )
     }
 
-    function SummaryPage({ onBack }: { onBack: () => void }): React.ReactElement {
+
+    function MemoryLibrary({ updatedAt }: { updatedAt: number | null }): React.ReactElement {
       const [summary, setSummary] = React.useState<ManagementSummary | null>(null)
       const [error, setError] = React.useState('')
-      const [attempt, setAttempt] = React.useState(0)
       const [notice, setNotice] = React.useState('')
+      const [attempt, setAttempt] = React.useState(0)
+      const [filter, setFilter] = React.useState<LibraryFilter>('全部')
+      const [query, setQuery] = React.useState('')
+      const [selectedId, setSelectedId] = React.useState<string>()
+      const [saving, setSaving] = React.useState(false)
+      const request = React.useRef<AbortController>()
+      const search = React.useRef<HTMLInputElement>(null)
+
       React.useEffect(() => {
         const controller = new AbortController()
+        request.current = controller
         requestManagementSummary(controller.signal).then(
-          item => { if (!controller.signal.aborted) setSummary(item) },
+          result => {
+            if (!controller.signal.aborted) {
+              setSummary(result)
+              setError('')
+            }
+          },
           failure => {
-            if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : summaryUnavailable)
+            if (!controller.signal.aborted) {
+              setError(failure instanceof Error ? failure.message : summaryUnavailable)
+            }
           },
         )
         return () => controller.abort()
-      }, [attempt])
+      }, [attempt, updatedAt])
 
-      return h('section', { 'aria-label': '记忆摘要', style: { padding: '8px 0', display: 'grid', gap: 20 } },
-        h('header', { style: { display: 'grid', gap: 12 } },
-          h('button', { type: 'button', style: { ...actionStyle, justifySelf: 'start' }, onClick: onBack, autoFocus: true }, '‹ 返回记忆设置'),
-          h('h2', { style: { margin: 0 } }, '记忆摘要'),
-          summary?.updatedAt
-            ? h('p', { style: { margin: 0, opacity: 0.7 } }, '记忆整理于 ' + new Date(summary.updatedAt).toLocaleString())
-            : null,
+      function reload() {
+        setError('')
+        setAttempt(previous => previous + 1)
+        search.current?.focus()
+      }
+
+      const rows = summary ? libraryRows(summary) : []
+      const needle = query.trim().toLowerCase()
+      const matches = rows.filter(row => {
+        if (filter !== '全部' && row.category !== filter) return false
+        return !needle || [row.category, row.text, 'environment' in row ? row.environment : '']
+          .some(text => text.toLowerCase().includes(needle))
+      })
+      const selected = matches.find(row => row.id === selectedId) ?? matches[0]
+
+      function saved(updated: ManagementSummary, action: MemoryEdit['action']) {
+        request.current?.abort()
+        setSummary(updated)
+        setError('')
+        setNotice(action === 'correct' ? '已更正这条记忆。' : '已忘记这条记忆。')
+        search.current?.focus({ preventScroll: true })
+      }
+
+      return h(React.Fragment, null,
+        h('header', null,
+          h('h2', null, '记忆列表'),
+          h('p', { className: 'memory-secondary', style: { marginTop: 4 } }, '按类别浏览，或搜索需要核对的一条记忆。'),
         ),
-        notice ? h('p', { role: 'status', style: { margin: 0 } }, notice) : null,
+        h('div', { className: 'memory-toolbar' },
+          h('div', { className: 'memory-filters', role: 'group', 'aria-label': '记忆分类' },
+            libraryFilters.map(category => h('button', {
+              key: category, type: 'button', 'aria-pressed': filter === category,
+              disabled: saving,
+              onClick: () => { setFilter(category); setSelectedId(undefined) },
+            }, category)),
+          ),
+          h('input', {
+            ref: search, className: 'memory-search', type: 'search', 'aria-label': '搜索记忆',
+            placeholder: '搜索记忆…', value: query, readOnly: saving,
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setQuery(event.currentTarget.value),
+          }),
+        ),
+        notice ? h('p', { role: 'status' }, notice) : null,
         error ? h('div', { role: 'alert' },
           h('p', null, error),
-          h('button', {
-            type: 'button', style: actionStyle,
-            onClick: () => { setError(''); setAttempt(value => value + 1) },
-          }, '重试'),
-        ) : !summary ? h('p', { role: 'status', style: { margin: 0 } }, '正在生成摘要…')
-          : !summary.sections.length ? h('p', { style: { margin: 0 } }, '目前还没有已保存的记忆。')
-            : summary.sections.map(section => h('section', { key: section.title },
-              h('h3', { style: { margin: '0 0 8px' } }, section.title),
-              h('p', { style: { margin: 0, lineHeight: 1.7, whiteSpace: 'pre-line', overflowWrap: 'anywhere' } }, section.text),
-              section.entries?.length ? h('details', { style: { marginTop: 10 } },
-                h('summary', { style: { cursor: 'pointer' } }, '逐条管理'),
-                h('ul', { style: { margin: 0, paddingLeft: 20 } },
-                  section.entries.map(entry => h(EntryManagement, {
-                    key: entry.key, entry, revision: summary.revision,
-                    onSaved: (updated, message) => { setSummary(updated); setNotice(message) },
-                  })),
+          h('button', { type: 'button', style: actionStyle, onClick: reload, disabled: saving }, '重试'),
+        ) : null,
+        !summary ? (!error ? h('p', { role: 'status' }, '正在读取记忆…') : null) :
+          h('div', { className: 'memory-panels' },
+            h('section', { className: 'memory-results', 'aria-label': '搜索结果' },
+              h('p', { className: 'memory-result-count memory-secondary', 'aria-live': 'polite' },
+                matches.length ? matches.length + ' 个结果' :
+                  needle ? '没有匹配的记忆。' : '此分类下暂无记忆。'),
+              matches.map(row => h('button', {
+                key: row.id, type: 'button', className: 'memory-result',
+                'aria-current': selected?.id === row.id, disabled: saving,
+                onClick: () => setSelectedId(row.id),
+              },
+                h('span', { className: 'memory-result-text' }, row.text),
+                h('small', { className: 'memory-secondary' }, row.category,
+                  'entry' in row && row.entry.manual ? ' · 手动更正' : ''),
+              )),
+            ),
+            h('section', { className: 'memory-detail', 'aria-label': '当前条目' },
+              selected ? h(React.Fragment, null,
+                h('h3', null, selected.category),
+                'entry' in selected ? h(EntryManagement, {
+                  key: selected.id + ':' + attempt, entry: selected.entry, revision: summary.revision,
+                  saving, onSaved: saved, onSaving: setSaving, onReload: reload,
+                }) : h('ul', { style: { margin: 0, paddingInlineStart: 20 } },
+                  selected.environment.split('\n').filter(Boolean).map((line, index) =>
+                    h('li', { key: index, style: { marginBottom: 6 } }, line)),
                 ),
-              ) : null,
-            )),
+              ) : h('p', { className: 'memory-secondary' }, needle ? '试试其他关键词或分类。' : '暂无条目可查看。'),
+            ),
+          ),
       )
     }
 
     function MemoryPage(): React.ReactElement {
       const [snapshot, setSnapshot] = React.useState<MemorySnapshot | null>(null)
-      const [error, setError] = React.useState('')
+      const [readError, setReadError] = React.useState(false)
+      const [saveError, setSaveError] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
-      const [refresh, setRefresh] = React.useState(0)
-      const [managing, setManaging] = React.useState(false)
-      const manageButton = React.useRef<HTMLButtonElement>(null)
-      const restoreFocus = React.useRef(false)
+
       React.useEffect(() => {
-        if (!managing && restoreFocus.current) {
-          manageButton.current?.focus()
-          restoreFocus.current = false
-        }
-      }, [managing])
-      React.useEffect(() => {
+        if (saving) return
         const controller = new AbortController()
+        let loading = false
         async function load() {
+          if (loading) return
+          loading = true
           try {
             const current = await requestMemory(undefined, controller.signal)
             if (controller.signal.aborted) return
             setSnapshot(current)
-            setError('')
+            setReadError(false)
           } catch {
-            if (!controller.signal.aborted) setError('暂时无法读取记忆设置。')
+            if (!controller.signal.aborted) setReadError(true)
+          } finally {
+            loading = false
           }
         }
         void load()
         const timer = window.setInterval(() => { void load() }, 2500)
         return () => { controller.abort(); window.clearInterval(timer) }
-      }, [refresh])
+      }, [saving])
 
       async function toggle(enabled: boolean) {
         setSaving(true)
+        setSaveError(false)
         try {
           setSnapshot(await requestMemory(enabled))
-          setError('')
-          setRefresh(previous => previous + 1)
+          setReadError(false)
         } catch {
-          setError('保存记忆设置失败，请重试。')
+          setSaveError(true)
         } finally {
           setSaving(false)
         }
       }
 
-      if (managing) return h(SummaryPage, {
-        onBack: () => { restoreFocus.current = true; setManaging(false) },
-      })
-
-      return h('section', { style: { padding: '8px 0', display: 'grid', gap: 12 } },
-        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-          h('input', {
-            type: 'checkbox', checked: snapshot?.enabled ?? false, disabled: saving || !snapshot,
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) => { void toggle(event.target.checked) },
-          }),
-          '启用长期记忆',
-        ),
-        h('p', { style: { margin: 0 } }, '开启后，新会话会在后台检查本机开发工具，并从符合条件的旧会话里整理个人背景和长期协作偏好。'),
-        error ? h('p', { role: 'alert' }, error) : null,
-        snapshot?.processing ? h('p', { role: 'status' }, '正在后台整理。') : null,
-        snapshot?.updatedAt
-          ? h('p', { style: { margin: 0 } }, '最近整理于 ' + new Date(snapshot.updatedAt).toLocaleString())
-          : null,
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 18, marginTop: 8,
-            borderTop: '1px solid color-mix(in srgb, currentColor 16%, transparent)', paddingBlock: 16,
-          },
-        },
-          h('div', null,
-            h('h3', { style: { margin: '0 0 6px' } }, '记忆摘要'),
-            h('p', { style: { margin: 0, opacity: 0.75 } }, '查看从已保存记忆整理出的概览。'),
+      return h('section', { className: 'mydsh-memory-library', 'aria-label': '记忆' },
+        h('style', null, libraryStyle),
+        h(MemoryLibrary, { updatedAt: snapshot?.updatedAt ?? null }),
+        h('section', { className: 'memory-setting', 'aria-label': '长期记忆设置' },
+          h('label', null,
+            h('span', null,
+              h('strong', null, '启用长期记忆'),
+              h('small', { id: 'mydsh-memory-description', className: 'memory-secondary' },
+                '从符合条件的旧会话整理长期信息，并检查本机开发工具。'),
+            ),
+            h('input', {
+              type: 'checkbox', role: 'switch', checked: snapshot?.enabled ?? false, disabled: saving || !snapshot,
+              'aria-label': '启用长期记忆', 'aria-describedby': 'mydsh-memory-description',
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) => { void toggle(event.currentTarget.checked) },
+            }),
           ),
-          h('button', { ref: manageButton, style: actionStyle, type: 'button', onClick: () => setManaging(true) }, '管理'),
+          readError ? h('p', { role: 'alert' }, '暂时无法读取记忆设置。') : null,
+          saveError ? h('p', { role: 'alert' }, '保存记忆设置失败，请重试。') : null,
+          snapshot?.processing ? h('p', { role: 'status' }, '正在后台整理。') : null,
+          snapshot && !snapshot.processing ? h('p', { className: 'memory-secondary' },
+            snapshot.updatedAt ? '最近整理 · ' + new Date(snapshot.updatedAt).toLocaleString() : '尚未整理。',
+          ) : null,
         ),
       )
     }
